@@ -1,14 +1,18 @@
 /*
  * ============================================================================
- * ชื่อโปรแกรม : ESP32-CAM First Project - Board Verification Test
- * บอร์ดเป้าหมาย : AI-Thinker ESP32-CAM (Arduino Framework / VS Code + PlatformIO)
+ * ชื่อโปรแกรม : ESP32-CAM Lab 02 - PWM Flash LED Control (LEDC)
+ * บอร์ดเป้าหมาย : AI-Thinker ESP32-CAM (Arduino-ESP32 Core 3.x / VS Code + PlatformIO)
  * หน้าที่ของโปรแกรม :
- *   1. ทดสอบการสื่อสารผ่าน Serial Monitor (115200 baud) และแสดงข้อมูลระบบของบอร์ด
- *      (Chip Model, CPU Cores/Freq, Flash Size, Free Heap, PSRAM 4MB และ MAC)
- *   2. ทดสอบไฟ Flash LED บนบอร์ด (GPIO 4, Active High) โดยเปิดสั้นๆ ตอนเริ่มต้น (100 ms)
- *      และทุกๆ 5 วินาที (80 ms) เพื่อยืนยันว่าไฟเลี้ยงเสถียร ไม่เกิด Brownout
- *   3. ทดสอบกระพริบ Status LED บนบอร์ด (GPIO 33, Active Low) ทุก 1 วินาที
- *      พร้อมแสดงค่า Uptime และ Free Heap ต่อเนื่องบน Serial Monitor
+ *   1. ควบคุมความสว่างของไฟ Flash LED (GPIO 4) ด้วยสัญญาณ PWM (LEDC)
+ *      ความถี่ 5,000 Hz ความละเอียด 8-bit (ค่า Duty 0 - 255 หรือ 0% - 100%)
+ *   2. รองรับ 2 โหมดการทำงานผ่าน Serial Monitor (115200 baud) แบบ Non-blocking:
+ *      - โหมด Auto Fade (ค่าเริ่มต้น / พิมพ์ 'a') : หรี่ไฟขึ้น-ลงอัตโนมัติ (0% <-> 50%)
+ *      - โหมด Manual (พิมพ์ตัวเลข 0 - 100)       : กำหนดความสว่างไฟ Flash เป็นเปอร์เซ็นต์ทันที
+ *      - พิมพ์ 'h' เพื่อแสดงเมนูคำสั่ง
+ *   3. แสดงสถานะด้วย Status LED (GPIO 33, Active Low) และรายงานค่า PWM บน Serial Monitor
+ * หมายเหตุ :
+ *   - ใช้ API LEDC แบบใหม่ของ Arduino-ESP32 Core 3.x: ledcAttach(pin, freq, res) และ ledcWrite(pin, duty)
+ *   - การใช้ PWM ช่วยลดความร้อน ลดแสงแสบตา และลดโอกาสไฟตก (Brownout) เมื่อเทียบกับการเปิด 100% ค้าง
  * ============================================================================
  */
 
@@ -16,78 +20,140 @@
 
 // กำหนดขา LED บนบอร์ด AI-Thinker ESP32-CAM
 constexpr uint8_t STATUS_LED_PIN = 33;  // Red Status LED (Active Low: LOW = ติด, HIGH = ดับ)
-constexpr uint8_t FLASH_LED_PIN  = 4;   // White Flash LED (Active High: HIGH = ติด, LOW = ดับ)
+constexpr uint8_t FLASH_LED_PIN  = 4;   // White Flash LED (PWM Output)
 
-uint32_t blinkCount = 0;
+// กำหนดพารามิเตอร์ PWM (LEDC)
+constexpr uint32_t PWM_FREQ_HZ    = 5000;  // ความถี่ PWM 5 kHz (ตาคนมองไม่เห็นการกระพริบ)
+constexpr uint8_t  PWM_RES_BITS   = 8;     // ความละเอียด 8-bit (0 - 255)
+constexpr uint8_t  PWM_MAX_DUTY   = 255;
+constexpr uint8_t  AUTO_MAX_PCT   = 50;    // จำกัดความสว่างสูงสุดในโหมด Auto Fade ที่ 50% เพื่อไม่ให้แสบตา/ร้อน
 
-void printSystemInfo() {
-  Serial.println();
-  Serial.println("========================================");
-  Serial.println("  Hello ESP32-CAM : First Project Test  ");
-  Serial.println("========================================");
+// ตัวแปรสถานะการทำงาน
+bool     autoFadeMode    = true;
+int      currentPercent  = 0;
+int      fadeDirection   = 1;     // 1 = สว่างขึ้น, -1 = หรี่ลง
+uint32_t lastFadeMs      = 0;
+uint32_t lastLogMs       = 0;
+constexpr uint32_t FADE_STEP_INTERVAL_MS = 40;   // ปรับความสว่างทุก 40 ms
+constexpr uint32_t LOG_INTERVAL_MS       = 500;  // พิมพ์สถานะทุก 500 ms ในโหมด Auto
 
-  Serial.printf("Chip Model     : %s (Rev %d)\n", ESP.getChipModel(), ESP.getChipRevision());
-  Serial.printf("CPU Cores      : %d Core(s)\n", ESP.getChipCores());
-  Serial.printf("CPU Frequency  : %u MHz\n", ESP.getCpuFreqMHz());
-  Serial.printf("Flash Size     : %u MB\n", ESP.getFlashChipSize() / (1024 * 1024));
-  Serial.printf("Free Heap      : %u bytes\n", ESP.getFreeHeap());
+void setFlashPercent(int percent) {
+  percent = constrain(percent, 0, 100);
+  currentPercent = percent;
 
-  if (psramFound()) {
-    Serial.printf("PSRAM Status   : FOUND (Total: %u bytes, Free: %u bytes)\n",
-                  ESP.getPsramSize(), ESP.getFreePsram());
-  } else {
-    Serial.println("PSRAM Status   : NOT FOUND (ตรวจสอบ build_flags ใน platformio.ini)");
-  }
-
-  uint64_t chipId = ESP.getEfuseMac();
-  Serial.printf("Chip ID (MAC)  : %04X%08X\n",
-                (uint16_t)(chipId >> 32), (uint32_t)chipId);
-  Serial.println("========================================");
+  // แปลงค่า 0-100% เป็น Duty Cycle 0-255
+  uint8_t duty = static_cast<uint8_t>((percent * PWM_MAX_DUTY) / 100);
+  ledcWrite(FLASH_LED_PIN, duty);
 }
 
-void pulseFlashLed(uint16_t durationMs) {
-  Serial.printf("[Flash LED] ON (%u ms)\n", durationMs);
-  digitalWrite(FLASH_LED_PIN, HIGH);
-  delay(durationMs);
-  digitalWrite(FLASH_LED_PIN, LOW);
-  Serial.println("[Flash LED] OFF");
+void printHelp() {
+  Serial.println();
+  Serial.println("========================================");
+  Serial.println("  ESP32-CAM Lab 02 : PWM Flash Control  ");
+  Serial.println("========================================");
+  Serial.printf("PWM Pin : GPIO %u | Freq : %lu Hz | Res : %u-bit (0-%u)\n",
+                FLASH_LED_PIN, (unsigned long)PWM_FREQ_HZ, PWM_RES_BITS, PWM_MAX_DUTY);
+  Serial.println("คำสั่งผ่าน Serial Monitor:");
+  Serial.println("  a       -> เปิดโหมด Auto Fade (หรี่ไฟ 0% <-> 50% อัตโนมัติ)");
+  Serial.println("  0 - 100 -> ปรับความสว่าง Manual เป็น % (เช่น 0, 10, 25, 50, 100)");
+  Serial.println("  h       -> แสดงเมนูนี้อีกครั้ง");
+  Serial.println("========================================\n");
+}
+
+void handleSerialCommand() {
+  if (!Serial.available()) {
+    return;
+  }
+
+  String input = Serial.readStringUntil('\n');
+  input.trim();
+  if (input.length() == 0) {
+    return;
+  }
+
+  if (input.equalsIgnoreCase("h")) {
+    printHelp();
+    return;
+  }
+
+  if (input.equalsIgnoreCase("a")) {
+    autoFadeMode = true;
+    fadeDirection = 1;
+    Serial.println("[Mode] Switched to AUTO FADE (0% <-> 50%)");
+    return;
+  }
+
+  // ตรวจสอบว่าเป็นตัวเลข 0 - 100 หรือไม่
+  bool isNumber = true;
+  for (size_t i = 0; i < input.length(); i++) {
+    if (!isDigit(input[i])) {
+      isNumber = false;
+      break;
+    }
+  }
+
+  if (isNumber) {
+    int targetPct = input.toInt();
+    if (targetPct >= 0 && targetPct <= 100) {
+      autoFadeMode = false;
+      setFlashPercent(targetPct);
+      uint8_t duty = static_cast<uint8_t>((currentPercent * PWM_MAX_DUTY) / 100);
+      Serial.printf("[Manual] Flash Brightness = %3d%% (Duty: %3u / %u)\n",
+                    currentPercent, duty, PWM_MAX_DUTY);
+      return;
+    }
+  }
+
+  Serial.printf("[Error] ไม่รู้จักคำสั่ง '%s' (พิมพ์ 'h' เพื่อดูวิธีใช้)\n", input.c_str());
 }
 
 void setup() {
   Serial.begin(115200);
-  delay(1500);  // รอให้ Serial Monitor เชื่อมต่อก่อนพิมพ์ข้อความเริ่มต้น
+  delay(1500);
 
-  // ตั้งค่าขา LED และปิดไฟเริ่มต้น
+  // ตั้งค่า Status LED (Active Low) ให้ติดค้างเพื่อบอกว่าระบบพร้อมทำงาน
   pinMode(STATUS_LED_PIN, OUTPUT);
-  pinMode(FLASH_LED_PIN, OUTPUT);
-  digitalWrite(STATUS_LED_PIN, HIGH);  // Active Low -> HIGH คือดับ
-  digitalWrite(FLASH_LED_PIN, LOW);    // Active High -> LOW คือดับ
+  digitalWrite(STATUS_LED_PIN, LOW);
 
-  // 1. แสดงข้อมูลระบบของบอร์ดบน Serial Monitor
-  printSystemInfo();
+  // ผูกขา Flash LED (GPIO 4) เข้ากับระบบ PWM (LEDC API ของ Arduino-ESP32 Core 3.x)
+  bool ok = ledcAttach(FLASH_LED_PIN, PWM_FREQ_HZ, PWM_RES_BITS);
+  if (!ok) {
+    Serial.println("[ERROR] ledcAttach failed!");
+  }
 
-  // 2. ทดสอบเปิดไฟ Flash LED สั้นๆ 1 ครั้งตอนเริ่มทำงาน
-  Serial.println("[Test] Testing Flash LED (GPIO 4)...");
-  pulseFlashLed(100);
-  Serial.println("[Test] Starting Status LED (GPIO 33) blink loop...\n");
+  setFlashPercent(0);
+  printHelp();
+  Serial.println("[Mode] Starting in AUTO FADE (0% <-> 50%)...");
 }
 
 void loop() {
-  blinkCount++;
+  // 1. รับคำสั่งจาก Serial Monitor ตลอดเวลา (Non-blocking)
+  handleSerialCommand();
 
-  // กระพริบ Status LED (GPIO 33, Active Low)
-  digitalWrite(STATUS_LED_PIN, LOW);   // ติด
-  Serial.printf("[#%lu] Status LED: ON  | Uptime: %lu s | Free Heap: %u bytes\n",
-                (unsigned long)blinkCount,
-                (unsigned long)(millis() / 1000),
-                ESP.getFreeHeap());
-  delay(500);
+  // 2. อัปเดตการหรี่ไฟอัตโนมัติเมื่ออยู่ในโหมด Auto Fade
+  if (autoFadeMode) {
+    uint32_t now = millis();
 
-  digitalWrite(STATUS_LED_PIN, HIGH);  // ดับ
-  delay(500);
+    if (now - lastFadeMs >= FADE_STEP_INTERVAL_MS) {
+      lastFadeMs = now;
 
-  // ทุกๆ 5 รอบ (ประมาณ 5 วินาที) ให้ยิงไฟ Flash LED สั้นๆ 80 ms
-  if (blinkCount % 5 == 0) {
-    pulseFlashLed(80);
+      currentPercent += fadeDirection;
+      if (currentPercent >= AUTO_MAX_PCT) {
+        currentPercent = AUTO_MAX_PCT;
+        fadeDirection = -1;
+      } else if (currentPercent <= 0) {
+        currentPercent = 0;
+        fadeDirection = 1;
+      }
+
+      setFlashPercent(currentPercent);
+    }
+
+    if (now - lastLogMs >= LOG_INTERVAL_MS) {
+      lastLogMs = now;
+      uint8_t duty = static_cast<uint8_t>((currentPercent * PWM_MAX_DUTY) / 100);
+      Serial.printf("[Auto Fade] Brightness: %3d%% | Duty: %3u / %u\n",
+                    currentPercent, duty, PWM_MAX_DUTY);
+    }
   }
 }
